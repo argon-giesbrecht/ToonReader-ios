@@ -1,0 +1,32 @@
+﻿name: Build unsigned iOS IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Build unsigned app
+        run: xcodebuild -project ToonReader.xcodeproj -scheme ToonReader -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+      - name: Package IPA
+        run: |
+          APP_PATH=$(find ~/Library/Developer/Xcode/DerivedData -path '*/Build/Products/Release-iphoneos/ToonReader.app' -print -quit)
+          test -n "$APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/ToonReader.app
+          zip -r ToonReader-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ToonReader-unsigned-ipa
+          path: ToonReader-unsigned.ipa
+          retention-days: 7

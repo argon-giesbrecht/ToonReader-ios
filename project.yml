@@ -1,0 +1,20 @@
+﻿name: ToonReader
+options:
+  bundleIdPrefix: ca.argongiesbrecht
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  ToonReader:
+    type: application
+    platform: iOS
+    sources:
+      - ToonReader
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ca.argongiesbrecht.ToonReader
+        PRODUCT_NAME: ToonReader
+        SWIFT_VERSION: 5.0
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: YES
+        CODE_SIGNING_ALLOWED: NO

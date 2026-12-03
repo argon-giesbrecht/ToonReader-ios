@@ -14,3 +14,5 @@ Push to `main`, then open the repository's Actions tab and download the `ToonRea
 - Bulk series downloading, chapter-list parsing, reading progress, ad filtering, and persistent library indexing are not implemented yet.
 - Popup windows are redirected into the embedded browser; this is not comprehensive ad blocking.
 - Test on your own device and only save content you are authorized to access.
+rebuild test 9:56
+rebuild test 9:56

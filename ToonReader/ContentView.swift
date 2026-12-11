@@ -319,68 +319,68 @@ struct WebBrowser: UIViewRepresentable {
         // Keep selectors specific: broad ".ad" selectors could hide comic content.
         let cleanupScript = """
         (() => {
-  // Known third-party ad containers.
-  const selectors = [
-    'iframe[src="doubleclick"]',
-    'iframe[src="googlesyndication"]',
-    'iframe[src="adnxs"]',
-    '[id^="google_ads"]',
-    '[class="advertisement"]',
-    '[id="advertisement"]',
-    '[class="ad-container"]',
-    '[id="ad-container"]',
-    '[class="adsbygoogle"]'
-  ];
+        // Known third-party ad containers.
+        const selectors = [
+        'iframe[src="doubleclick"]',
+        'iframe[src="googlesyndication"]',
+        'iframe[src="adnxs"]',
+        '[id^="google_ads"]',
+        '[class="advertisement"]',
+        '[id="advertisement"]',
+        '[class="ad-container"]',
+        '[id="ad-container"]',
+        '[class="adsbygoogle"]'
+        ];
 
-  const removeLiveAdTiles = () => {
-    // Find small labels whose complete visible text is "Live".
-    const elements = document.querySelectorAll('span, div, label, strong, b');
+        const removeLiveAdTiles = () => {
+        // Find small labels whose complete visible text is "Live".
+        const elements = document.querySelectorAll('span, div, label, strong, b');
 
-    elements.forEach(badge => {
-      const text = (badge.textContent || '').trim().toLowerCase();
-      if (text !== 'live') return;
+        elements.forEach(badge => {
+            const text = (badge.textContent || '').trim().toLowerCase();
+            if (text !== 'live') return;
 
-      // Walk upward until we find the actual media card,
-      // rather than removing only the small badge.
-      let candidate = badge;
-      for (let i = 0; i < 7 && candidate.parentElement; i++) {
-        candidate = candidate.parentElement;
+            // Walk upward until we find the actual media card,
+            // rather than removing only the small badge.
+            let candidate = badge;
+            for (let i = 0; i < 7 && candidate.parentElement; i++) {
+            candidate = candidate.parentElement;
 
-        const rect = candidate.getBoundingClientRect();
-        const hasMedia = candidate.querySelector(
-          'img, video, iframe, picture'
-        );
+            const rect = candidate.getBoundingClientRect();
+            const hasMedia = candidate.querySelector(
+                'img, video, iframe, picture'
+            );
 
-        if (
-          hasMedia &&
-          rect.width > 180 &&
-          rect.height > 150 &&
-          rect.width < window.innerWidth * 1.2
-        ) {
-          candidate.remove();
-          break;
-        }
-      }
-    });
-  };
+            if (
+                hasMedia &&
+                rect.width > 180 &&
+                rect.height > 150 &&
+                rect.width < window.innerWidth * 1.2
+            ) {
+                candidate.remove();
+                break;
+            }
+            }
+        });
+        };
 
-  const removeAds = () => {
-    document.querySelectorAll(selectors.join(',')).forEach(el => el.remove());
-    removeLiveAdTiles();
-  };
+        const removeAds = () => {
+        document.querySelectorAll(selectors.join(',')).forEach(el => el.remove());
+        removeLiveAdTiles();
+        };
 
-  removeAds();
+        removeAds();
 
-  // Keep checking because the site loads more content dynamically.
-  const observer = new MutationObserver(() => removeAds());
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-    characterData: true
-  });
+        // Keep checking because the site loads more content dynamically.
+        const observer = new MutationObserver(() => removeAds());
+        observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true
+        });
 
-  window.open = () => null;
-})();
+        window.open = () => null;
+        })();
         """
         contentController.addUserScript(WKUserScript(
             source: cleanupScript,

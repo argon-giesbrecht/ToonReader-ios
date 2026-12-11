@@ -473,11 +473,24 @@ struct ReadingListView: View {
         NavigationStack {
             List {
                 if model.bookmarks.isEmpty {
-                    ContentUnavailableView(
-                        "Your Reading List is empty",
-                        systemImage: "bookmark",
-                        description: Text("Open a chapter and tap Reading List to save its URL.")
-                    )
+                    // iOS 16-compatible empty state.
+// ContentUnavailableView requires iOS 17, so we build
+// this simple placeholder using standard SwiftUI views.
+VStack(spacing: 12) {
+    Image(systemName: "bookmark")
+        .font(.system(size: 36))
+        .foregroundColor(.secondary)
+
+    Text("Your Reading List is empty")
+        .font(.headline)
+
+    Text("Open a chapter and tap Reading List to save its URL.")
+        .font(.subheadline)
+        .foregroundColor(.secondary)
+        .multilineTextAlignment(.center)
+}
+.frame(maxWidth: .infinity)
+.padding(.vertical, 40)
                 } else {
                     ForEach(model.bookmarks) { bookmark in
                         Button {

@@ -505,11 +505,6 @@ struct ReadingListView: View {
             }
             .navigationTitle("Reading List")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    EditButton()
-                }
-            }
         }
         .preferredColorScheme(.dark)
     }

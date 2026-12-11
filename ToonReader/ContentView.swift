@@ -1,7 +1,18 @@
-﻿import SwiftUI
+import SwiftUI
 import WebKit
 import Combine
 import UIKit
+
+// MARK: - Saved content models
+
+/// A bookmark remembers an online page. It is intentionally separate from
+/// SavedChapter, which represents image files downloaded for offline reading.
+struct ReadingBookmark: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var title: String
+    var url: String
+    var savedAt: Date = Date()
+}
 
 struct SavedChapter: Identifiable, Codable {
     var id: UUID = UUID()
@@ -11,13 +22,109 @@ struct SavedChapter: Identifiable, Codable {
     var savedAt: Date = Date()
 }
 
+// MARK: - App state and persistence
+
+@MainActor
 final class ReaderModel: ObservableObject {
     @Published var address = "https://www.toongod.org/"
     @Published var pageTitle = "ToonReader"
-    @Published var status = "Open a chapter on Toongod, then tap Collect images."
+    @Published var status = "Open a chapter, then save it to your Reading List."
     @Published var imageURLs: [String] = []
     @Published var chapters: [SavedChapter] = []
+    @Published private(set) var bookmarks: [ReadingBookmark] = []
+
+    // The WebView is owned by SwiftUI. A weak reference avoids retaining it.
     weak var webView: WKWebView?
+
+    // UserDefaults is appropriate for this small collection of URLs and titles.
+    private let bookmarksKey = "ToonReader.ReadingBookmarks"
+
+    init() {
+        loadBookmarks()
+    }
+
+    private func loadBookmarks() {
+        guard let data = UserDefaults.standard.data(forKey: bookmarksKey) else { return }
+        do {
+            bookmarks = try JSONDecoder().decode([ReadingBookmark].self, from: data)
+        } catch {
+            // A bad/old saved value should not prevent the browser from launching.
+            status = "Could not load Reading List: \(error.localizedDescription)"
+        }
+    }
+
+    private func persistBookmarks() {
+        do {
+            let data = try JSONEncoder().encode(bookmarks)
+            UserDefaults.standard.set(data, forKey: bookmarksKey)
+        } catch {
+            status = "Could not save Reading List: \(error.localizedDescription)"
+        }
+    }
+
+    /// Save the real URL and title from WKWebView, not just the editable address field.
+    func addCurrentPageToReadingList() {
+        guard let url = webView?.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            status = "Open a webpage before adding it to your Reading List."
+            return
+        }
+
+        let urlString = url.absoluteString
+        let title = webView?.title?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty ?? url.host ?? "Untitled page"
+
+        // Update an existing bookmark rather than creating duplicate URLs.
+        if let index = bookmarks.firstIndex(where: { $0.url == urlString }) {
+            bookmarks[index].title = title
+            bookmarks[index].savedAt = Date()
+            status = "Updated '\(title)' in your Reading List."
+        } else {
+            bookmarks.insert(ReadingBookmark(title: title, url: urlString), at: 0)
+            status = "Added '\(title)' to your Reading List."
+        }
+        persistBookmarks()
+    }
+
+    func deleteBookmarks(at offsets: IndexSet) {
+        bookmarks.remove(atOffsets: offsets)
+        persistBookmarks()
+    }
+
+    /// Open a saved URL in the embedded browser.
+    func openBookmark(_ bookmark: ReadingBookmark) {
+        guard let url = URL(string: bookmark.url) else {
+            status = "That saved URL is invalid."
+            return
+        }
+        address = bookmark.url
+        webView?.load(URLRequest(url: url))
+    }
+
+    /// Keep the address field and displayed title synchronized with browser navigation.
+    func pageDidChange(url: URL?, title: String?) {
+        guard let url else { return }
+        address = url.absoluteString
+        pageTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? url.host ?? "ToonReader"
+    }
+
+    func navigateToAddress() {
+        guard let url = URL(string: address),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            status = "Enter a valid webpage URL beginning with https://"
+            return
+        }
+        webView?.load(URLRequest(url: url))
+    }
+
+    // MARK: Image collection
+    // The existing image collector is retained for this update. Its JavaScript
+    // returns a Promise; evaluateJavaScript may not bridge that Promise reliably.
+    // We should repair and test image collection as a separate follow-up.
 
     func collectImages() {
         let js = """
@@ -29,7 +136,7 @@ final class ReaderModel: ObservableObject {
               .filter(Boolean).forEach(u => { try { const x = new URL(u, location.href); if (/^https?:$/.test(x.protocol)) found.add(x.href); } catch(e) {} });
           });
           scan();
-          let last = 0;
+          let last = -1;
           for (let i = 0; i < 80; i++) {
             window.scrollBy(0, Math.max(500, window.innerHeight * 0.8));
             await sleep(350);
@@ -42,10 +149,16 @@ final class ReaderModel: ObservableObject {
         })();
         """
         webView?.evaluateJavaScript(js) { [weak self] result, error in
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 guard let self else { return }
-                if let error { self.status = "Image scan failed: \(error.localizedDescription)"; return }
-                guard let value = result as? [String: Any] else { self.status = "No image results returned."; return }
+                if let error {
+                    self.status = "Image scan failed: \(error.localizedDescription)"
+                    return
+                }
+                guard let value = result as? [String: Any] else {
+                    self.status = "No image results returned."
+                    return
+                }
                 self.pageTitle = value["title"] as? String ?? "Chapter"
                 self.imageURLs = value["urls"] as? [String] ?? []
                 self.status = "Found \(self.imageURLs.count) image URLs."
@@ -54,9 +167,14 @@ final class ReaderModel: ObservableObject {
     }
 
     func saveCurrentChapter() {
-        guard let webView, !imageURLs.isEmpty else { status = "Collect images first."; return }
+        guard let webView, !imageURLs.isEmpty else {
+            status = "Collect images first."
+            return
+        }
         status = "Downloading \(imageURLs.count) images…"
-        let safeTitle = pageTitle.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        let safeTitle = pageTitle
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
         let js = """
         (async () => {
           const urls = \(jsonArray(imageURLs));
@@ -76,10 +194,17 @@ final class ReaderModel: ObservableObject {
         })();
         """
         webView.evaluateJavaScript(js) { [weak self] result, error in
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 guard let self else { return }
-                if let error { self.status = "Download failed: \(error.localizedDescription)"; return }
-                guard let items = result as? [[String: Any]] else { self.status = "Download returned no files."; return }
+                if let error {
+                    self.status = "Download failed: \(error.localizedDescription)"
+                    return
+                }
+                guard let items = result as? [[String: Any]] else {
+                    self.status = "Download returned no files."
+                    return
+                }
+
                 let fm = FileManager.default
                 do {
                     let root = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
@@ -87,19 +212,29 @@ final class ReaderModel: ObservableObject {
                     try fm.createDirectory(at: folder, withIntermediateDirectories: true)
                     var names: [String] = []
                     var failures = 0
+
                     for item in items {
                         guard let dataString = item["data"] as? String,
                               let comma = dataString.firstIndex(of: ","),
-                              let data = Data(base64Encoded: String(dataString[dataString.index(after: comma)...])) else { failures += 1; continue }
+                              let data = Data(base64Encoded: String(dataString[dataString.index(after: comma)...])) else {
+                            failures += 1
+                            continue
+                        }
                         let index = (item["index"] as? Int ?? names.count) + 1
                         let ext = (item["type"] as? String)?.contains("png") == true ? "png" : "jpg"
                         let name = String(format: "%04d.%@", index, ext)
                         try data.write(to: folder.appendingPathComponent(name), options: .atomic)
                         names.append(name)
                     }
-                    self.chapters.insert(SavedChapter(title: safeTitle, folder: folder.lastPathComponent, files: names), at: 0)
-                    self.status = "Saved \(names.count) images; \(failures) failed. Open Library to read offline."
-                } catch { self.status = "Could not save chapter: \(error.localizedDescription)" }
+
+                    self.chapters.insert(
+                        SavedChapter(title: safeTitle, folder: folder.lastPathComponent, files: names),
+                        at: 0
+                    )
+                    self.status = "Saved \(names.count) images; \(failures) failed. Open Offline Library to read."
+                } catch {
+                    self.status = "Could not save chapter: \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -111,87 +246,333 @@ final class ReaderModel: ObservableObject {
     }
 }
 
+// MARK: - Main browser screen
+
 struct ContentView: View {
     @StateObject private var model = ReaderModel()
     @State private var showLibrary = false
+    @State private var showReadingList = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack {
                     TextField("Enter a Toongod URL", text: $model.address)
-                        .textInputAutocapitalization(.never).keyboardType(.URL).autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
                         .textFieldStyle(.roundedBorder)
-                    Button("Go") { model.webView?.load(URLRequest(url: URL(string: model.address) ?? URL(string: "https://www.toongod.org/")!)) }
-                }.padding(8)
+                    Button("Go") { model.navigateToAddress() }
+                }
+                .padding(8)
+
                 WebBrowser(model: model)
+
                 VStack(spacing: 8) {
-                    Text(model.status).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    HStack {
-                        Button("Collect images") { model.collectImages() }.buttonStyle(.borderedProminent)
-                        Button("Save chapter") { model.saveCurrentChapter() }.buttonStyle(.bordered)
-                        Button("Library") { showLibrary = true }.buttonStyle(.bordered)
+                    Text(model.status)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .lineLimit(2)
+
+                    // Reading List = online bookmarks. Offline Library = downloaded files.
+                    HStack(spacing: 6) {
+                        Button("Collect") { model.collectImages() }
+                            .buttonStyle(.borderedProminent)
+                        Button("Save") { model.saveCurrentChapter() }
+                            .buttonStyle(.bordered)
+                        Button("Reading List") { showReadingList = true }
+                            .buttonStyle(.bordered)
+                        Button("Library") { showLibrary = true }
+                            .buttonStyle(.bordered)
                     }
-                }.padding(10).background(.bar)
+                    .font(.caption)
+                }
+                .padding(10)
+                .background(.bar)
             }
-            .navigationTitle("ToonReader").navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $showLibrary) { LibraryView(model: model) }
+            .navigationTitle("ToonReader")
+            .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showLibrary) {
+                LibraryView(model: model)
+            }
+            .sheet(isPresented: $showReadingList) {
+                ReadingListView(model: model) {
+                    showReadingList = false
+                }
+            }
             .preferredColorScheme(.dark)
         }
     }
 }
 
+// MARK: - Embedded browser and ad filtering
+
 struct WebBrowser: UIViewRepresentable {
     @ObservedObject var model: ReaderModel
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        let view = WKWebView(frame: .zero, configuration: config)
-        view.navigationDelegate = context.coordinator
-        view.uiDelegate = context.coordinator
-        view.allowsBackForwardNavigationGestures = true
-        model.webView = view
-        view.load(URLRequest(url: URL(string: "https://www.toongod.org/")!))
-        return view
+        let contentController = WKUserContentController()
+
+        // Remove common ad containers, including ones inserted after page load.
+        // Keep selectors specific: broad ".ad" selectors could hide comic content.
+        let cleanupScript = """
+        (() => {
+          const selectors = [
+            'iframe[src*="doubleclick"]',
+            'iframe[src*="googlesyndication"]',
+            'iframe[src*="adnxs"]',
+            '[id^="google_ads"]',
+            '[class*="advertisement"]',
+            '[id*="advertisement"]',
+            '[class*="ad-container"]',
+            '[id*="ad-container"]',
+            '[class*="adsbygoogle"]'
+          ];
+          const removeAds = () => document.querySelectorAll(selectors.join(',')).forEach(el => el.remove());
+          removeAds();
+          const observer = new MutationObserver(removeAds);
+          observer.observe(document.documentElement, { childList: true, subtree: true });
+          // Block scripted popups. The native WebView delegate below also keeps
+          // legitimate new-window links inside this browser rather than Safari.
+          window.open = () => null;
+        })();
+        """
+        contentController.addUserScript(WKUserScript(
+            source: cleanupScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false
+        ))
+        config.userContentController = contentController
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = true
+        model.webView = webView
+
+        // Wait for WebKit's asynchronous rule compilation before the first request.
+        installAdBlockingRules(on: contentController) {
+            webView.load(URLRequest(url: URL(string: "https://www.toongod.org/")!))
+        }
+        return webView
     }
+
     func updateUIView(_ uiView: WKWebView, context: Context) {}
-    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(model: model)
+    }
+
+    private func installAdBlockingRules(
+        on controller: WKUserContentController,
+        completion: @escaping () -> Void
+    ) {
+        let domains = [
+            "doubleclick.net", "*.doubleclick.net",
+            "googlesyndication.com", "*.googlesyndication.com",
+            "googleadservices.com", "*.googleadservices.com",
+            "adnxs.com", "*.adnxs.com",
+            "taboola.com", "*.taboola.com",
+            "outbrain.com", "*.outbrain.com",
+            "popads.net", "*.popads.net",
+            "popcash.net", "*.popcash.net",
+            "exoclick.com", "*.exoclick.com",
+            "trafficjunky.com", "*.trafficjunky.com",
+            "propellerads.com", "*.propellerads.com",
+            "adsterra.com", "*.adsterra.com",
+            "adform.net", "*.adform.net",
+            "criteo.com", "*.criteo.com"
+        ]
+
+        // WebKit's content-blocker format is JSON. JSONSerialization handles
+        // escaping and avoids hand-building a fragile JSON string.
+        let rule: [String: Any] = [
+            "trigger": [
+                "url-filter": ".*",
+                "if-domain": domains
+            ],
+            "action": ["type": "block"]
+        ]
+
+        guard let data = try? JSONSerialization.data(withJSONObject: [rule]),
+              let json = String(data: data, encoding: .utf8) else {
+            completion()
+            return
+        }
+
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "ToonReaderAdBlockRules",
+            encodedContentRuleList: json
+        ) { ruleList, error in
+            if let ruleList {
+                controller.add(ruleList)
+            } else {
+                // Do not prevent app startup if WebKit rejects a filter rule.
+                print("Ad rules could not be compiled: \(error?.localizedDescription ?? "unknown error")")
+            }
+            DispatchQueue.main.async(execute: completion)
+        }
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url { webView.load(URLRequest(url: url)) }
+        private let model: ReaderModel
+
+        init(model: ReaderModel) {
+            self.model = model
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            // Read the final URL/title after redirects and normal page navigation.
+            model.pageDidChange(url: webView.url, title: webView.title)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let host = navigationAction.request.url?.host?.lowercased() else {
+                decisionHandler(.allow)
+                return
+            }
+
+            // Backstop for top-level navigations to known ad domains.
+            let blockedHosts = [
+                "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+                "adnxs.com", "taboola.com", "outbrain.com", "popads.net",
+                "popcash.net", "exoclick.com", "trafficjunky.com",
+                "propellerads.com", "adsterra.com", "adform.net", "criteo.com"
+            ]
+            let isAdHost = blockedHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+            decisionHandler(isAdHost ? .cancel : .allow)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
             return nil
         }
     }
 }
 
-struct LibraryView: View {
+// MARK: - Reading List UI
+
+struct ReadingListView: View {
     @ObservedObject var model: ReaderModel
+    let onOpen: () -> Void
+
     var body: some View {
         NavigationStack {
             List {
-                if model.chapters.isEmpty { Text("No chapters saved yet.").foregroundStyle(.secondary) }
-                ForEach(model.chapters) { chapter in
-                    NavigationLink(chapter.title) { OfflineChapterView(chapter: chapter) }
+                if model.bookmarks.isEmpty {
+                    ContentUnavailableView(
+                        "Your Reading List is empty",
+                        systemImage: "bookmark",
+                        description: Text("Open a chapter and tap Reading List to save its URL.")
+                    )
+                } else {
+                    ForEach(model.bookmarks) { bookmark in
+                        Button {
+                            model.openBookmark(bookmark)
+                            onOpen()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(bookmark.title)
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                Text(bookmark.url)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text("Saved \(bookmark.savedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                    .onDelete(perform: model.deleteBookmarks)
                 }
-            }.navigationTitle("Offline Library")
-        }.preferredColorScheme(.dark)
+            }
+            .navigationTitle("Reading List")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    EditButton()
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Offline Library UI
+
+struct LibraryView: View {
+    @ObservedObject var model: ReaderModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if model.chapters.isEmpty {
+                    Text("No chapters saved yet.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.chapters) { chapter in
+                    NavigationLink(chapter.title) {
+                        OfflineChapterView(chapter: chapter)
+                    }
+                }
+            }
+            .navigationTitle("Offline Library")
+        }
+        .preferredColorScheme(.dark)
     }
 }
 
 struct OfflineChapterView: View {
     let chapter: SavedChapter
+
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(chapter.files, id: \.self) { file in
-                    if let image = loadImage(file: file, folder: chapter.folder) { image.resizable().scaledToFit() }
+                    if let image = loadImage(file: file, folder: chapter.folder) {
+                        image.resizable().scaledToFit()
+                    }
                 }
             }
-        }.background(.black).navigationTitle(chapter.title).navigationBarTitleDisplayMode(.inline)
+        }
+        .background(.black)
+        .navigationTitle(chapter.title)
+        .navigationBarTitleDisplayMode(.inline)
     }
+
     private func loadImage(file: String, folder: String) -> Image? {
-        guard let root = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false) else { return nil }
+        guard let root = try? FileManager.default.url(
+            for: .documentDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        ) else { return nil }
+
         let url = root.appendingPathComponent("Library/\(folder)/\(file)")
-        guard let data = try? Data(contentsOf: url), let uiImage = UIImage(data: data) else { return nil }
+        guard let data = try? Data(contentsOf: url),
+              let uiImage = UIImage(data: data) else { return nil }
         return Image(uiImage: uiImage)
     }
+}
+
+// Small helper to keep optional title handling readable.
+private extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }

@@ -29,6 +29,41 @@ final class ReaderModel: ObservableObject {
     @Published var address = "https://www.toongod.org/"
     @Published var pageTitle = "ToonReader"
     @Published var status = "Open a chapter, then save it to your Reading List."
+    // Temporary diagnostics for identifying the wrapper that leaves blank ad space.
+    @Published var inspectionReport = "Open a page, then tap Inspect Page."
+
+    func inspectPage() {
+        let js = """
+        (() => {
+          const history = window.__toonReaderAdDebug || [];
+          const candidates = Array.from(document.querySelectorAll('div, section, article, aside, iframe'))
+            .map(el => {
+              const r = el.getBoundingClientRect();
+              const style = getComputedStyle(el);
+              return { tag: el.tagName.toLowerCase(), id: el.id || '', className: (typeof el.className === 'string' ? el.className : '').slice(0, 180),
+                width: Math.round(r.width), height: Math.round(r.height), top: Math.round(r.top + window.scrollY),
+                display: style.display, visibility: style.visibility, minHeight: style.minHeight,
+                childTags: Array.from(el.children).slice(0, 8).map(c => c.tagName.toLowerCase()).join(','),
+                text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 100) };
+            })
+            .filter(x => x.width > 180 && x.height > 100 && x.height < 900 && (x.text === '' || /ad|advert|sponsor|live/i.test(x.className + ' ' + x.id + ' ' + x.text)))
+            .slice(0, 35);
+          return JSON.stringify({ page: location.href, title: document.title, removedAdAncestors: history, possiblePlaceholders: candidates }, null, 2);
+        })();
+        """
+        webView?.evaluateJavaScript(js) { [weak self] result, error in
+            Task { @MainActor in
+                guard let self else { return }
+                if let error {
+                    self.inspectionReport = "Inspection failed: \(error.localizedDescription)"
+                } else if let report = result as? String {
+                    self.inspectionReport = report
+                } else {
+                    self.inspectionReport = "The page did not return an inspection report."
+                }
+            }
+        }
+    }
     @Published var imageURLs: [String] = []
     @Published var chapters: [SavedChapter] = []
     @Published private(set) var bookmarks: [ReadingBookmark] = []
@@ -252,6 +287,7 @@ struct ContentView: View {
     @StateObject private var model = ReaderModel()
     @State private var showLibrary = false
     @State private var showReadingList = false
+    @State private var showInspector = false
 
     var body: some View {
         NavigationStack {
@@ -285,6 +321,11 @@ struct ContentView: View {
                             .buttonStyle(.bordered)
                         Button("Library") { showLibrary = true }
                             .buttonStyle(.bordered)
+                        Button("Inspect") {
+                            model.inspectPage()
+                            showInspector = true
+                        }
+                        .buttonStyle(.bordered)
                     }
                     .font(.caption)
                 }
@@ -300,6 +341,31 @@ struct ContentView: View {
                 ReadingListView(model: model) {
                     showReadingList = false
                 }
+            }
+            .sheet(isPresented: $showInspector) {
+                NavigationStack {
+                    ScrollView {
+                        Text(model.inspectionReport)
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
+                    .navigationTitle("Page Inspector")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { showInspector = false }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Copy") {
+                                UIPasteboard.general.string = model.inspectionReport
+                                model.status = "Inspection report copied. Paste it into ChatGPT."
+                            }
+                        }
+                    }
+                }
+                .preferredColorScheme(.dark)
             }
             .preferredColorScheme(.dark)
         }
@@ -357,6 +423,22 @@ struct WebBrowser: UIViewRepresentable {
                 rect.height > 150 &&
                 rect.width < window.innerWidth * 1.2
             ) {
+                // Keep a small, sanitized record before removing the ad tile.
+                // This lets the temporary inspector identify the wrapper that may
+                // still be reserving height after the media element is removed.
+                window.__toonReaderAdDebug = window.__toonReaderAdDebug || [];
+                const chain = [];
+                let node = candidate;
+                for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+                  const box = node.getBoundingClientRect();
+                  chain.push({ tag: node.tagName.toLowerCase(), id: node.id || '',
+                    className: (typeof node.className === 'string' ? node.className : '').slice(0, 180),
+                    width: Math.round(box.width), height: Math.round(box.height),
+                    minHeight: getComputedStyle(node).minHeight,
+                    childTags: Array.from(node.children).slice(0, 8).map(child => child.tagName.toLowerCase()).join(',') });
+                }
+                window.__toonReaderAdDebug.push({ badge: 'Live', ancestors: chain });
+                if (window.__toonReaderAdDebug.length > 10) window.__toonReaderAdDebug.shift();
                 candidate.remove();
                 break;
             }

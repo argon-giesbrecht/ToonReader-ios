@@ -1,4 +1,4 @@
-import SwiftUI
+﻿import SwiftUI
 import WebKit
 import Combine
 import UIKit
@@ -206,7 +206,7 @@ final class ReaderModel: ObservableObject {
             status = "Collect images first."
             return
         }
-        status = "Downloading \(imageURLs.count) images…"
+        status = "Downloading \(imageURLs.count) imagesâ€¦"
         let safeTitle = pageTitle
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
@@ -387,6 +387,9 @@ struct WebBrowser: UIViewRepresentable {
         (() => {
         // Known third-party ad containers.
         const selectors = [
+        // Remove Toongod's complete ad slots, not just their blocked iframes.
+        '.ad.c-ads.custom-code.body-top-ads',
+        '.ad.c-ads.custom-code.body-bottom-ads',
         'iframe[src="doubleclick"]',
         'iframe[src="googlesyndication"]',
         'iframe[src="adnxs"]',
@@ -709,3 +712,4 @@ struct OfflineChapterView: View {
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
+

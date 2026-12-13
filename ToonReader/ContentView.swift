@@ -1,4 +1,4 @@
-﻿import SwiftUI
+import SwiftUI
 import WebKit
 import Combine
 import UIKit
@@ -612,7 +612,7 @@ VStack(spacing: 12) {
     Text("Your Reading List is empty")
         .font(.headline)
 
-    Text("Open a chapter and tap Reading List to save its URL.")
+    Text("Open a page, then tap + to save its URL here.")
         .font(.subheadline)
         .foregroundColor(.secondary)
         .multilineTextAlignment(.center)
@@ -646,6 +646,18 @@ VStack(spacing: 12) {
             }
             .navigationTitle("Reading List")
             .navigationBarTitleDisplayMode(.inline)
+            // The + button saves the exact page currently open in the embedded browser.
+            // ReaderModel persists the bookmark locally using UserDefaults.
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        model.addCurrentPageToReadingList()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Add current page to Reading List")
+                }
+            }
         }
         .preferredColorScheme(.dark)
     }

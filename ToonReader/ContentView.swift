@@ -167,12 +167,59 @@ final class ReaderModel: ObservableObject {
         webView?.load(URLRequest(url: url))
     }
 
+    /// Identify a Toongod series independently of its chapter number.
+    /// Example: /webtoon/my-comic/chapter-11/ and chapter-12/ share one key.
+    private func toongodSeriesKey(for url: URL) -> String? {
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard parts.count >= 3,
+              parts[0].lowercased() == "webtoon",
+              parts.contains(where: {     /// Keep the address field and displayed title synchronized with browser navigation.
+    func pageDidChange(url: URL?, title: String?) {
+        guard let url else { return }
+        address = url.absoluteString
+        pageTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? url.host ?? "ToonReader"
+    }.lowercased().hasPrefix("chapter") }) else {
+            return nil
+        }
+        return "/" + parts[0].lowercased() + "/" + parts[1].lowercased() + "/"
+    }
+
+    /// If a saved comic navigates to another chapter in the same series,
+    /// move its existing Reading List entry to that chapter instead of
+    /// creating a separate bookmark for every chapter.
+    private func advanceReadingListEntry(to url: URL, title: String) {
+        guard let newSeriesKey = toongodSeriesKey(for: url),
+              let index = bookmarks.firstIndex(where: { bookmark in
+                  guard let savedURL = URL(string: bookmark.url),
+                        let savedSeriesKey = toongodSeriesKey(for: savedURL) else {
+                      return false
+                  }
+                  return savedSeriesKey == newSeriesKey
+              }) else {
+            return
+        }
+
+        let newURL = url.absoluteString
+        let changed = bookmarks[index].url != newURL || bookmarks[index].title != title
+        guard changed else { return }
+
+        bookmarks[index].url = newURL
+        bookmarks[index].title = title
+        // A new chapter starts at the top; subsequent scrolling records its progress.
+        bookmarks[index].progress = 0
+        bookmarks[index].lastReadAt = Date()
+        persistBookmarks()
+        status = "Reading List updated to \(title)."
+    }
+
     /// Keep the address field and displayed title synchronized with browser navigation.
     func pageDidChange(url: URL?, title: String?) {
         guard let url else { return }
         address = url.absoluteString
         pageTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? url.host ?? "ToonReader"
+        advanceReadingListEntry(to: url, title: pageTitle)
     }
 
     func navigateToAddress() {

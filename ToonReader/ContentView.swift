@@ -173,13 +173,7 @@ final class ReaderModel: ObservableObject {
         let parts = url.path.split(separator: "/").map(String.init)
         guard parts.count >= 3,
               parts[0].lowercased() == "webtoon",
-              parts.contains(where: {     /// Keep the address field and displayed title synchronized with browser navigation.
-    func pageDidChange(url: URL?, title: String?) {
-        guard let url else { return }
-        address = url.absoluteString
-        pageTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
-            ?? url.host ?? "ToonReader"
-    }.lowercased().hasPrefix("chapter") }) else {
+              parts.contains(where: { $0.lowercased().hasPrefix("chapter") }) else {
             return nil
         }
         return "/" + parts[0].lowercased() + "/" + parts[1].lowercased() + "/"
@@ -221,7 +215,6 @@ final class ReaderModel: ObservableObject {
             ?? url.host ?? "ToonReader"
         advanceReadingListEntry(to: url, title: pageTitle)
     }
-
     func navigateToAddress() {
         guard let url = URL(string: address),
               let scheme = url.scheme?.lowercased(),

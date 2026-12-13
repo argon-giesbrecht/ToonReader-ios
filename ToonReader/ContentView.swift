@@ -12,6 +12,9 @@ struct ReadingBookmark: Identifiable, Codable, Equatable {
     var title: String
     var url: String
     var savedAt: Date = Date()
+    // Optional fields allow older locally-saved bookmarks to keep decoding.
+    var progress: Double? = nil
+    var lastReadAt: Date? = nil
 }
 
 struct SavedChapter: Identifiable, Codable {
@@ -115,12 +118,38 @@ final class ReaderModel: ObservableObject {
         if let index = bookmarks.firstIndex(where: { $0.url == urlString }) {
             bookmarks[index].title = title
             bookmarks[index].savedAt = Date()
+            bookmarks[index].lastReadAt = Date()
             status = "Updated '\(title)' in your Reading List."
         } else {
-            bookmarks.insert(ReadingBookmark(title: title, url: urlString), at: 0)
+            bookmarks.insert(ReadingBookmark(
+                title: title,
+                url: urlString,
+                progress: 0,
+                lastReadAt: Date()
+            ), at: 0)
             status = "Added '\(title)' to your Reading List."
         }
         persistBookmarks()
+    }
+
+    /// Record normalized scroll progress (0.0 at the top, 1.0 at the bottom).
+    /// Only saved pages are tracked, and writes are throttled to meaningful changes.
+    func recordReadingProgress(urlString: String, progress: Double) {
+        guard let index = bookmarks.firstIndex(where: { $0.url == urlString }) else { return }
+        let value = min(max(progress, 0), 1)
+        guard abs((bookmarks[index].progress ?? 0) - value) >= 0.01 else { return }
+        bookmarks[index].progress = value
+        bookmarks[index].lastReadAt = Date()
+        persistBookmarks()
+    }
+
+    /// Return a saved page's last position so the browser can restore it.
+    func readingProgress(for url: URL?) -> Double? {
+        guard let url,
+              let bookmark = bookmarks.first(where: { $0.url == url.absoluteString }),
+              let progress = bookmark.progress,
+              progress > 0.01 else { return nil }
+        return min(max(progress, 0), 1)
     }
 
     func deleteBookmarks(at offsets: IndexSet) {
@@ -472,6 +501,26 @@ struct WebBrowser: UIViewRepresentable {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: false
         ))
+        // Report normalized scroll position for saved pages. The bridge runs only
+        // in the main frame, so embedded ads/iframes cannot update reading progress.
+        let progressScript = """
+        // If the reader starts interacting while delayed restoration is pending,
+        // don't let a later retry pull them back to the saved position.
+        ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach(type => {
+          window.addEventListener(type, () => { window.__toonReaderManualScroll = true; }, { passive: true, once: true });
+        });
+        window.addEventListener('scroll', () => {
+          const maxScroll = Math.max(document.documentElement.scrollHeight - window.innerHeight, 1);
+          const progress = Math.min(Math.max(window.scrollY / maxScroll, 0), 1);
+          window.webkit.messageHandlers.toonProgress.postMessage({ url: location.href, progress: progress });
+        }, { passive: true });
+        """
+        contentController.addUserScript(WKUserScript(
+            source: progressScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
+        contentController.add(context.coordinator, name: "toonProgress")
         config.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -544,7 +593,7 @@ struct WebBrowser: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private let model: ReaderModel
 
         init(model: ReaderModel) {
@@ -554,6 +603,36 @@ struct WebBrowser: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             // Read the final URL/title after redirects and normal page navigation.
             model.pageDidChange(url: webView.url, title: webView.title)
+            restoreReadingProgress(in: webView)
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "toonProgress",
+                  let payload = message.body as? [String: Any],
+                  let url = payload["url"] as? String,
+                  let progress = payload["progress"] as? Double else { return }
+            model.recordReadingProgress(urlString: url, progress: progress)
+        }
+
+        /// Retry restoration because Toongod loads some chapter images lazily,
+        /// changing the page height shortly after the initial navigation finishes.
+        private func restoreReadingProgress(in webView: WKWebView) {
+            guard let url = webView.url,
+                  let progress = model.readingProgress(for: url) else { return }
+            let targetURL = url.absoluteString
+            let script = """
+            (() => {
+              if (window.__toonReaderManualScroll) return;
+              const maxScroll = Math.max(document.documentElement.scrollHeight - window.innerHeight, 0);
+              window.scrollTo(0, maxScroll * \(progress));
+            })();
+            """
+            for delay in [0.4, 1.2, 2.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
+                    guard let self, let webView, webView.url?.absoluteString == targetURL else { return }
+                    webView.evaluateJavaScript(script, completionHandler: nil)
+                }
+            }
         }
 
         func webView(
@@ -634,7 +713,10 @@ VStack(spacing: 12) {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                Text("Saved \(bookmark.savedAt.formatted(date: .abbreviated, time: .shortened))")
+                                let progress = bookmark.progress ?? 0
+                                Text(progress > 0.01
+                                     ? "\(Int(progress * 100))% read â€¢ Last read \((bookmark.lastReadAt ?? bookmark.savedAt).formatted(date: .abbreviated, time: .shortened))"
+                                     : "Not started â€¢ Saved \(bookmark.savedAt.formatted(date: .abbreviated, time: .shortened))")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                             }

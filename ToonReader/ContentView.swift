@@ -32,6 +32,26 @@ final class ReaderModel: ObservableObject {
     @Published var address = "https://www.toongod.org/"
     @Published var pageTitle = "ToonReader"
     @Published var status = "Open a chapter, then save it to your Reading List."
+    // Immersive reader presentation state, driven by embedded-page scroll/tap events.
+    @Published var readerChromeVisible = true
+    @Published var readerProgress = 0.0
+
+    func handleReaderChromeEvent(_ payload: [String: Any]) {
+        if let progress = payload["progress"] as? Double {
+            readerProgress = min(max(progress, 0), 1)
+        }
+        switch payload["kind"] as? String {
+        case "toggle":
+            readerChromeVisible.toggle()
+        case "scroll":
+            if let direction = payload["direction"] as? String {
+                if direction == "down" { readerChromeVisible = false }
+                else if direction == "up" { readerChromeVisible = true }
+            }
+        default:
+            break
+        }
+    }
     // Temporary diagnostics for identifying the wrapper that leaves blank ad space.
     @Published var inspectionReport = "Open a page, then tap Inspect Page."
 
@@ -210,6 +230,8 @@ final class ReaderModel: ObservableObject {
     /// Keep the address field and displayed title synchronized with browser navigation.
     func pageDidChange(url: URL?, title: String?) {
         guard let url else { return }
+        readerChromeVisible = true
+        readerProgress = 0
         address = url.absoluteString
         pageTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? url.host ?? "ToonReader"
@@ -361,19 +383,30 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack {
-                    TextField("Enter a Toongod URL", text: $model.address)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        .autocorrectionDisabled()
-                        .textFieldStyle(.roundedBorder)
-                    Button("Go") { model.navigateToAddress() }
+                if model.readerChromeVisible {
+                    HStack {
+                        TextField("Enter a Toongod URL", text: $model.address)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder)
+                        Button("Go") { model.navigateToAddress() }
+                    }
+                    .padding(8)
                 }
-                .padding(8)
 
-                WebBrowser(model: model)
+                ZStack(alignment: .top) {
+                    WebBrowser(model: model)
+                    ProgressView(value: model.readerProgress)
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                        .frame(height: 2)
+                        .opacity(model.readerProgress > 0 ? 1 : 0)
+                        .allowsHitTesting(false)
+                }
 
-                VStack(spacing: 8) {
+                if model.readerChromeVisible {
+                    VStack(spacing: 8) {
                     Text(model.status)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -398,10 +431,12 @@ struct ContentView: View {
                     }
                     .font(.caption)
                 }
-                .padding(10)
-                .background(.bar)
+                    .padding(10)
+                    .background(.bar)
+                }
             }
-            .navigationTitle("ToonReader")
+            .navigationTitle(model.readerChromeVisible ? "ToonReader" : "")
+            .toolbar(model.readerChromeVisible ? .visible : .hidden, for: .navigationBar)
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showLibrary) {
                 LibraryView(model: model)
@@ -544,15 +579,67 @@ struct WebBrowser: UIViewRepresentable {
         // Report normalized scroll position for saved pages. The bridge runs only
         // in the main frame, so embedded ads/iframes cannot update reading progress.
         let progressScript = """
-        // If the reader starts interacting while delayed restoration is pending,
-        // don't let a later retry pull them back to the saved position.
+        // User interaction cancels delayed restoration of an old reading position.
         ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach(type => {
           window.addEventListener(type, () => { window.__toonReaderManualScroll = true; }, { passive: true, once: true });
         });
-        window.addEventListener('scroll', () => {
+
+        let lastY = window.scrollY;
+        let directionDistance = 0;
+        let lastDirection = '';
+        const sendReaderEvent = (kind, direction) => {
           const maxScroll = Math.max(document.documentElement.scrollHeight - window.innerHeight, 1);
           const progress = Math.min(Math.max(window.scrollY / maxScroll, 0), 1);
+          window.webkit.messageHandlers.toonReaderChrome.postMessage({
+            kind: kind, direction: direction || '', progress: progress
+          });
+        };
+
+        window.addEventListener('scroll', () => {
+          const currentY = window.scrollY;
+          const delta = currentY - lastY;
+          lastY = currentY;
+          const maxScroll = Math.max(document.documentElement.scrollHeight - window.innerHeight, 1);
+          const progress = Math.min(Math.max(currentY / maxScroll, 0), 1);
           window.webkit.messageHandlers.toonProgress.postMessage({ url: location.href, progress: progress });
+
+          // Keep controls visible at the beginning of each chapter.
+          if (currentY < 20) {
+            directionDistance = 0;
+            if (lastDirection !== 'up') {
+              lastDirection = 'up';
+              sendReaderEvent('scroll', 'up');
+            }
+            return;
+          }
+          if (Math.abs(delta) < 2) return;
+          const direction = delta > 0 ? 'down' : 'up';
+          if (direction !== lastDirection) {
+            lastDirection = direction;
+            directionDistance = 0;
+          }
+          directionDistance += Math.abs(delta);
+          // Threshold avoids flicker from tiny scroll movements.
+          if (directionDistance >= 18) {
+            directionDistance = 0;
+            sendReaderEvent('scroll', direction);
+          }
+        }, { passive: true });
+
+        // Tap the reading area or an image to toggle controls. Preserve page links,
+        // buttons, form fields, video controls, and embedded frames.
+        let tapStart = null;
+        document.addEventListener('pointerdown', event => {
+          tapStart = { x: event.clientX, y: event.clientY, target: event.target };
+        }, { passive: true });
+        document.addEventListener('pointerup', event => {
+          if (!tapStart) return;
+          const start = tapStart;
+          tapStart = null;
+          if (Math.abs(event.clientX - start.x) > 10 || Math.abs(event.clientY - start.y) > 10) return;
+          const target = start.target;
+          if (target && target.closest && target.closest('a, button, input, textarea, select, label, video, iframe, [role="button"]')) return;
+          sendReaderEvent('toggle', '');
         }, { passive: true });
         """
         contentController.addUserScript(WKUserScript(
@@ -561,6 +648,7 @@ struct WebBrowser: UIViewRepresentable {
             forMainFrameOnly: true
         ))
         contentController.add(context.coordinator, name: "toonProgress")
+        contentController.add(context.coordinator, name: "toonReaderChrome")
         config.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -647,11 +735,14 @@ struct WebBrowser: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "toonProgress",
-                  let payload = message.body as? [String: Any],
-                  let url = payload["url"] as? String,
-                  let progress = payload["progress"] as? Double else { return }
-            model.recordReadingProgress(urlString: url, progress: progress)
+            guard let payload = message.body as? [String: Any] else { return }
+            if message.name == "toonProgress" {
+                guard let url = payload["url"] as? String,
+                      let progress = payload["progress"] as? Double else { return }
+                model.recordReadingProgress(urlString: url, progress: progress)
+            } else if message.name == "toonReaderChrome" {
+                model.handleReaderChromeEvent(payload)
+            }
         }
 
         /// Retry restoration because Toongod loads some chapter images lazily,

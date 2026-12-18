@@ -1,4 +1,4 @@
-import SwiftUI
+﻿import SwiftUI
 import WebKit
 import Combine
 import UIKit
@@ -88,7 +88,13 @@ final class ReaderModel: ObservableObject {
         }
     }
     @Published var imageURLs: [String] = []
-    @Published var chapters: [SavedChapter] = []
+    @Published var showDownloadProgress = false
+    @Published var isDownloading = false
+    @Published var downloadCompleted = 0
+    @Published var downloadTotal = 0
+    @Published var downloadFailures = 0
+    @Published var downloadMessage = "Preparing downloadâ€¦"
+    private var downloadTask: Task<Void, Never>?    @Published var chapters: [SavedChapter] = []
     @Published private(set) var bookmarks: [ReadingBookmark] = []
 
     // The WebView is owned by SwiftUI. A weak reference avoids retaining it.
@@ -248,6 +254,124 @@ final class ReaderModel: ObservableObject {
     }
 
     // MARK: Image collection
+    // This scan is deliberately synchronous and never changes the page's scroll position.
+    func collectImages() {
+        guard let webView else {
+            status = "Open a chapter before collecting images."
+            return
+        }
+
+        let js = """
+        (() => {
+          const candidates = [];
+          const seen = new Set();
+          const add = (raw, img) => {
+            if (!raw) return;
+            try {
+              const url = new URL(raw, location.href);
+              if (!/^https?:$/.test(url.protocol) || seen.has(url.href)) return;
+              seen.add(url.href);
+              const rect = img ? img.getBoundingClientRect() : null;
+              const width = Math.max(img?.naturalWidth || 0, img?.width || 0, rect?.width || 0);
+              const height = Math.max(img?.naturalHeight || 0, img?.height || 0, rect?.height || 0);
+              // Exclude tiny interface graphics, but retain panels whose dimensions
+              // have not loaded yet (lazy images commonly report zero at this stage).
+              if (width > 0 && height > 0 && width < 90 && height < 90) return;
+              candidates.push(url.href);
+            } catch (_) {}
+          };
+
+          document.querySelectorAll('img').forEach(img => {
+            add(img.currentSrc, img);
+            add(img.getAttribute('src'), img);
+            add(img.getAttribute('data-src'), img);
+            add(img.getAttribute('data-lazy-src'), img);
+            add(img.getAttribute('data-original'), img);
+            add(img.getAttribute('data-original-src'), img);
+          });
+
+          document.querySelectorAll('picture source[srcset]').forEach(source => {
+            const first = (source.getAttribute('srcset') || '').split(',')[0].trim().split(/\s+/)[0];
+            add(first, null);
+          });
+
+          return { title: document.title, urls: candidates };
+        })();
+        """
+
+        webView.evaluateJavaScript(js) { [weak self] result, error in
+            Task { @MainActor in
+                guard let self else { return }
+                if let error {
+                    self.imageURLs = []
+                    self.status = "Image scan failed: \(error.localizedDescription)"
+                    return
+                }
+                guard let value = result as? [String: Any] else {
+                    self.imageURLs = []
+                    self.status = "The page did not return image results."
+                    return
+                }
+                self.pageTitle = (value["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "Chapter"
+                self.imageURLs = value["urls"] as? [String] ?? []
+                self.status = self.imageURLs.isEmpty
+                    ? "No image elements were found in the current page DOM."
+                    : "Found \(self.imageURLs.count) image URLs without moving the page. Some not-yet-loaded lazy images may not be available."
+            }
+        }
+    }
+
+    func cancelDownload() {
+        downloadTask?.cancel()
+        downloadMessage = "Cancellingâ€¦"
+    }
+
+    func saveCurrentChapter() {
+        guard !isDownloading else {
+            status = "A chapter download is already running."
+            return
+        }
+        guard !imageURLs.isEmpty else {
+            status = "Collect images first."
+            return
+        }
+        guard let webView, let chapterURL = webView.url else {
+            status = "Open a chapter before saving it."
+            return
+        }
+
+        let urls = imageURLs
+        let title = pageTitle
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeTitle = title.isEmpty ? "Chapter" : title
+        let userAgent = webView.customUserAgent ?? "Mozilla/5.0"
+        let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
+
+        isDownloading = true
+        showDownloadProgress = true
+        downloadCompleted = 0
+        downloadTotal = urls.count
+        downloadFailures = 0
+        downloadMessage = "Starting downloadâ€¦"
+
+        downloadTask = Task { [weak self] in
+            guard let self else { return }
+            let fm = FileManager.default
+            var temporaryFolder: URL?
+
+            do {
+                let root = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                let libraryRoot = root.appendingPathComponent("Library", isDirectory: true)
+                try fm.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
+
+                let temp = libraryRoot.appendingPathComponent(".download-\(UUID().uuidString)", isDirectory: true)
+                try fm.createDirectory(at: temp, withIntermediateDirectories: true)
+                temporaryFolder = temp
+
+                let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+                    cookieStore.getAllCookies { continuation.resume(returning: // MARK: Image collection
     // The existing image collector is retained for this update. Its JavaScript
     // returns a Promise; evaluateJavaScript may not bridge that Promise reliably.
     // We should repair and test image collection as a separate follow-up.
@@ -369,9 +493,137 @@ final class ReaderModel: ObservableObject {
         guard let data = try? JSONSerialization.data(withJSONObject: values),
               let string = String(data: data, encoding: .utf8) else { return "[]" }
         return string
+    }) }
+                }
+                let cookieHeader = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"]
+
+                var savedNames: [String] = []
+                var failures = 0
+
+                for (offset, urlString) in urls.enumerated() {
+                    try Task.checkCancellation()
+                    guard let url = URL(string: urlString) else {
+                        failures += 1
+                        downloadCompleted = offset + 1
+                        downloadFailures = failures
+                        continue
+                    }
+
+                    do {
+                        var request = URLRequest(url: url)
+                        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                        request.setValue(chapterURL.absoluteString, forHTTPHeaderField: "Referer")
+                        if let cookieHeader {
+                            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+                        }
+                        request.timeoutInterval = 45
+
+                        let (data, response) = try await URLSession.shared.data(for: request)
+                        try Task.checkCancellation()
+
+                        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                            throw URLError(.badServerResponse)
+                        }
+                        guard UIImage(data: data) != nil else {
+                            throw URLError(.cannotDecodeContentData)
+                        }
+
+                        let mime = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                        let ext = mime.contains("png") ? "png" : (mime.contains("webp") ? "webp" : "jpg")
+                        let filename = String(format: "%04d.%@", offset + 1, ext)
+                        try data.write(to: temp.appendingPathComponent(filename), options: .atomic)
+                        savedNames.append(filename)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        failures += 1
+                    }
+
+                    downloadCompleted = offset + 1
+                    downloadFailures = failures
+                    downloadMessage = "Downloaded \(downloadCompleted) of \(downloadTotal)â€¦"
+                }
+
+                try Task.checkCancellation()
+
+                guard !savedNames.isEmpty else {
+                    throw NSError(domain: "ToonReaderOfflineSave", code: 1, userInfo: [NSLocalizedDescriptionKey: "No images could be downloaded. Check the page and try again."])
+                }
+
+                // Avoid overwriting an existing chapter folder.
+                var finalFolder = libraryRoot.appendingPathComponent(safeTitle, isDirectory: true)
+                if fm.fileExists(atPath: finalFolder.path) {
+                    finalFolder = libraryRoot.appendingPathComponent("\(safeTitle)-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
+                }
+                try fm.moveItem(at: temp, to: finalFolder)
+                temporaryFolder = nil
+
+                let chapter = SavedChapter(title: safeTitle, folder: finalFolder.lastPathComponent, files: savedNames)
+                chapters.insert(chapter, at: 0)
+                status = "Saved \(savedNames.count) images; \(failures) failed. Open Offline Library to read."
+                downloadMessage = "Finished: \(savedNames.count) saved, \(failures) failed."
+            } catch is CancellationError {
+                if let temporaryFolder { try? fm.removeItem(at: temporaryFolder) }
+                status = "Download cancelled. No incomplete chapter was added to your Library."
+                downloadMessage = "Cancelled."
+            } catch {
+                if let temporaryFolder { try? fm.removeItem(at: temporaryFolder) }
+                status = "Could not save chapter: \(error.localizedDescription)"
+                downloadMessage = "Download failed."
+            }
+
+            isDownloading = false
+            downloadTask = nil
+        }
     }
 }
 
+// MARK: - Offline download progress
+struct DownloadProgressView: View {
+    @ObservedObject var model: ReaderModel
+
+    private var fraction: Double {
+        guard model.downloadTotal > 0 else { return 0 }
+        return Double(model.downloadCompleted) / Double(model.downloadTotal)
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("Saving chapter")
+                .font(.headline)
+
+            ProgressView(value: fraction)
+                .progressViewStyle(.linear)
+
+            Text("\(model.downloadCompleted) of \(model.downloadTotal) images")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            Text(model.downloadMessage)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            if model.isDownloading {
+                Button(role: .destructive) {
+                    model.cancelDownload()
+                } label: {
+                    Text("Cancel")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            } else {
+                Button("Done") {
+                    model.showDownloadProgress = false
+                }
+                .frame(maxWidth: .infinity)
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(24)
+        .preferredColorScheme(.dark)
+    }
+}
 // MARK: - Main browser screen
 
 struct ContentView: View {
@@ -438,7 +690,11 @@ struct ContentView: View {
             .navigationTitle(model.readerChromeVisible ? "ToonReader" : "")
             .toolbar(model.readerChromeVisible ? .visible : .hidden, for: .navigationBar)
             .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $showLibrary) {
+            .sheet(isPresented: $model.showDownloadProgress) {
+                DownloadProgressView(model: model)
+                    .presentationDetents([.height(230)])
+                    .interactiveDismissDisabled(model.isDownloading)
+            }            .sheet(isPresented: $showLibrary) {
                 LibraryView(model: model)
             }
             .sheet(isPresented: $showReadingList) {
@@ -937,4 +1193,5 @@ struct OfflineChapterView: View {
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
+
 

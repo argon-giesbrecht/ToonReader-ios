@@ -1,4 +1,4 @@
-import SwiftUI
+﻿import SwiftUI
 import WebKit
 import Combine
 import UIKit
@@ -255,7 +255,7 @@ final class ReaderModel: ObservableObject {
     // MARK: Image collection
     /// Read image URLs already present in the page DOM. This deliberately does
     /// not scroll, trigger lazy loading, or move the reader's viewport.
-    func collectImages() {
+    func collectImages(completion: (() -> Void)? = nil) {
         guard let webView else {
             status = "The browser is not ready."
             return
@@ -308,6 +308,7 @@ final class ReaderModel: ObservableObject {
                 self.pageTitle = (value["title"] as? String)?.nonEmpty ?? "Chapter"
                 self.imageURLs = value["urls"] as? [String] ?? []
                 self.status = "Found \(self.imageURLs.count) image URLs without scrolling."
+                completion?()
             }
         }
     }
@@ -319,16 +320,21 @@ final class ReaderModel: ObservableObject {
 
     func saveCurrentChapter() {
         guard !isDownloading else { return }
+        collectImages { [weak self] in
+            self?.beginSavingCurrentChapter()
+        }
+    }
+
+    private func beginSavingCurrentChapter() {
+        guard !isDownloading else { return }
         guard !imageURLs.isEmpty else {
-            status = "Collect images first."
+            status = "No comic images were found on this page."
             return
         }
         guard let webView, let pageURL = webView.url else {
             status = "Open a chapter before saving it."
             return
-        }
-
-        let urls = imageURLs.compactMap(URL.init(string:))
+        }let urls = imageURLs.compactMap(URL.init(string:))
         guard !urls.isEmpty else {
             status = "No valid image URLs were collected."
             return
@@ -346,7 +352,7 @@ final class ReaderModel: ObservableObject {
         downloadTotal = urls.count
         downloadFailures = 0
         isDownloading = true
-        status = "Preparing to save \(urls.count) imagesâ€¦"
+        status = "Preparing to save \(urls.count) imagesÃ¢â‚¬Â¦"
 
         downloadTask = Task { [weak self, weak webView] in
             guard let self, let webView else { return }
@@ -493,10 +499,9 @@ struct ContentView: View {
 
                     // Reading List = online bookmarks. Offline Library = downloaded files.
                     HStack(spacing: 6) {
-                        Button("Collect") { model.collectImages() }
+                        Button("Save Chapter") { model.saveCurrentChapter() }
                             .buttonStyle(.borderedProminent)
-                        Button("Save") { model.saveCurrentChapter() }
-                            .buttonStyle(.bordered)
+                            .disabled(model.isDownloading)
                         Button("Reading List") { showReadingList = true }
                             .buttonStyle(.bordered)
                         Button("Library") { showLibrary = true }
@@ -924,8 +929,8 @@ VStack(spacing: 12) {
                                     .lineLimit(1)
                                 let progress = bookmark.progress ?? 0
                                 Text(progress > 0.01
-                                     ? "\(Int(progress * 100))% read Ã¢â‚¬Â¢ Last read \((bookmark.lastReadAt ?? bookmark.savedAt).formatted(date: .abbreviated, time: .shortened))"
-                                     : "Not started Ã¢â‚¬Â¢ Saved \(bookmark.savedAt.formatted(date: .abbreviated, time: .shortened))")
+                                     ? "\(Int(progress * 100))% read ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ Last read \((bookmark.lastReadAt ?? bookmark.savedAt).formatted(date: .abbreviated, time: .shortened))"
+                                     : "Not started ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ Saved \(bookmark.savedAt.formatted(date: .abbreviated, time: .shortened))")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                             }
@@ -1015,4 +1020,5 @@ struct OfflineChapterView: View {
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
+
 

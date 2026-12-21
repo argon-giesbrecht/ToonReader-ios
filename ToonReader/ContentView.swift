@@ -89,6 +89,11 @@ final class ReaderModel: ObservableObject {
     }
     @Published var imageURLs: [String] = []
     @Published var chapters: [SavedChapter] = []
+    @Published var isDownloading = false
+    @Published var downloadCompleted = 0
+    @Published var downloadTotal = 0
+    @Published var downloadFailures = 0
+    private var downloadTask: Task<Void, Never>?
     @Published private(set) var bookmarks: [ReadingBookmark] = []
 
     // The WebView is owned by SwiftUI. A weak reference avoids retaining it.
@@ -248,127 +253,190 @@ final class ReaderModel: ObservableObject {
     }
 
     // MARK: Image collection
-    // The existing image collector is retained for this update. Its JavaScript
-    // returns a Promise; evaluateJavaScript may not bridge that Promise reliably.
-    // We should repair and test image collection as a separate follow-up.
-
+    /// Read image URLs already present in the page DOM. This deliberately does
+    /// not scroll, trigger lazy loading, or move the reader's viewport.
     func collectImages() {
+        guard let webView else {
+            status = "The browser is not ready."
+            return
+        }
+
         let js = """
-        (async () => {
-          const sleep = ms => new Promise(r => setTimeout(r, ms));
-          const found = new Set();
-          const scan = () => document.querySelectorAll('img').forEach(img => {
-            [img.currentSrc, img.src, img.getAttribute('data-src'), img.getAttribute('data-lazy-src'), img.getAttribute('data-original')]
-              .filter(Boolean).forEach(u => { try { const x = new URL(u, location.href); if (/^https?:$/.test(x.protocol)) found.add(x.href); } catch(e) {} });
+        (() => {
+          const found = [];
+          const seen = new Set();
+          const add = value => {
+            if (!value || typeof value !== 'string') return;
+            try {
+              const url = new URL(value, location.href);
+              if (!/^https?:$/.test(url.protocol) || seen.has(url.href)) return;
+              seen.add(url.href);
+              found.push(url.href);
+            } catch (_) {}
+          };
+          document.querySelectorAll('img').forEach(img => {
+            add(img.currentSrc);
+            add(img.getAttribute('src'));
+            add(img.getAttribute('data-src'));
+            add(img.getAttribute('data-lazy-src'));
+            add(img.getAttribute('data-original'));
+            add(img.getAttribute('data-url'));
+            const picture = img.closest('picture');
+            if (picture) picture.querySelectorAll('source').forEach(source => {
+              add(source.getAttribute('src'));
+              const srcset = source.getAttribute('srcset');
+              if (srcset) add(srcset.split(',')[0].trim().split(/\\s+/)[0]);
+            });
           });
-          scan();
-          let last = -1;
-          for (let i = 0; i < 80; i++) {
-            window.scrollBy(0, Math.max(500, window.innerHeight * 0.8));
-            await sleep(350);
-            scan();
-            if (window.scrollY === last && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 5) break;
-            last = window.scrollY;
-          }
-          window.scrollTo(0, 0);
-          return { title: document.title, urls: Array.from(found) };
+          return JSON.stringify({ title: document.title, urls: found });
         })();
         """
-        webView?.evaluateJavaScript(js) { [weak self] result, error in
+
+        webView.evaluateJavaScript(js) { [weak self] result, error in
             Task { @MainActor in
                 guard let self else { return }
                 if let error {
                     self.status = "Image scan failed: \(error.localizedDescription)"
                     return
                 }
-                guard let value = result as? [String: Any] else {
-                    self.status = "No image results returned."
+                guard let json = result as? String,
+                      let data = json.data(using: .utf8),
+                      let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    self.status = "The page did not return image results."
                     return
                 }
-                self.pageTitle = value["title"] as? String ?? "Chapter"
+                self.pageTitle = (value["title"] as? String)?.nonEmpty ?? "Chapter"
                 self.imageURLs = value["urls"] as? [String] ?? []
-                self.status = "Found \(self.imageURLs.count) image URLs."
+                self.status = "Found \(self.imageURLs.count) image URLs without scrolling."
             }
         }
+    }
+
+    func cancelDownload() {
+        guard isDownloading else { return }
+        downloadTask?.cancel()
     }
 
     func saveCurrentChapter() {
-        guard let webView, !imageURLs.isEmpty else {
+        guard !isDownloading else { return }
+        guard !imageURLs.isEmpty else {
             status = "Collect images first."
             return
         }
-        status = "Downloading \(imageURLs.count) imagesâ€¦"
+        guard let webView, let pageURL = webView.url else {
+            status = "Open a chapter before saving it."
+            return
+        }
+
+        let urls = imageURLs.compactMap(URL.init(string:))
+        guard !urls.isEmpty else {
+            status = "No valid image URLs were collected."
+            return
+        }
+
         let safeTitle = pageTitle
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
-        let js = """
-        (async () => {
-          const urls = \(jsonArray(imageURLs));
-          const output = [];
-          for (let i = 0; i < urls.length; i++) {
-            try {
-              const response = await fetch(urls[i], { credentials: 'include' });
-              if (!response.ok) throw new Error('HTTP ' + response.status);
-              const blob = await response.blob();
-              const dataURL = await new Promise((resolve, reject) => {
-                const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob);
-              });
-              output.push({ index: i, data: dataURL, type: blob.type || 'image/jpeg' });
-            } catch (e) { output.push({ index: i, error: String(e) }); }
-          }
-          return output;
-        })();
-        """
-        webView.evaluateJavaScript(js) { [weak self] result, error in
-            Task { @MainActor in
-                guard let self else { return }
-                if let error {
-                    self.status = "Download failed: \(error.localizedDescription)"
-                    return
-                }
-                guard let items = result as? [[String: Any]] else {
-                    self.status = "Download returned no files."
-                    return
-                }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let chapterTitle = safeTitle.isEmpty ? "Chapter" : safeTitle
+        let folderName = "\(chapterTitle)-\(UUID().uuidString.prefix(8))"
+        let fileManager = FileManager.default
 
-                let fm = FileManager.default
-                do {
-                    let root = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                    let folder = root.appendingPathComponent("Library/\(safeTitle)", isDirectory: true)
-                    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-                    var names: [String] = []
-                    var failures = 0
+        downloadCompleted = 0
+        downloadTotal = urls.count
+        downloadFailures = 0
+        isDownloading = true
+        status = "Preparing to save \(urls.count) imagesâ€¦"
 
-                    for item in items {
-                        guard let dataString = item["data"] as? String,
-                              let comma = dataString.firstIndex(of: ","),
-                              let data = Data(base64Encoded: String(dataString[dataString.index(after: comma)...])) else {
-                            failures += 1
-                            continue
+        downloadTask = Task { [weak self, weak webView] in
+            guard let self, let webView else { return }
+            var temporaryFolder: URL?
+            do {
+                let documents = try fileManager.url(
+                    for: .documentDirectory,
+                    in: .userDomainMask,
+                    appropriateFor: nil,
+                    create: true
+                )
+                let library = documents.appendingPathComponent("Library", isDirectory: true)
+                try fileManager.createDirectory(at: library, withIntermediateDirectories: true)
+                temporaryFolder = library.appendingPathComponent(".download-\(UUID().uuidString)", isDirectory: true)
+                guard let temporaryFolder else { throw URLError(.cannotCreateFile) }
+                try fileManager.createDirectory(at: temporaryFolder, withIntermediateDirectories: true)
+
+                let cookies = await withCheckedContinuation { continuation in
+                    webView.configuration.websiteDataStore.httpCookieStore.getAllCookies {
+                        continuation.resume(returning: $0)
+                    }
+                }
+                let cookieHeader = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"]
+                let userAgent = (try? await webView.evaluateJavaScript("navigator.userAgent")) as? String
+
+                var savedNames: [String] = []
+                for (index, imageURL) in urls.enumerated() {
+                    try Task.checkCancellation()
+                    var request = URLRequest(url: imageURL)
+                    request.timeoutInterval = 45
+                    request.setValue(pageURL.absoluteString, forHTTPHeaderField: "Referer")
+                    if let cookieHeader { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+                    if let userAgent { request.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
+
+                    do {
+                        let (data, response) = try await URLSession.shared.data(for: request)
+                        try Task.checkCancellation()
+                        guard let http = response as? HTTPURLResponse,
+                              (200...299).contains(http.statusCode),
+                              UIImage(data: data) != nil else {
+                            throw URLError(.cannotDecodeContentData)
                         }
-                        let index = (item["index"] as? Int ?? names.count) + 1
-                        let ext = (item["type"] as? String)?.contains("png") == true ? "png" : "jpg"
-                        let name = String(format: "%04d.%@", index, ext)
-                        try data.write(to: folder.appendingPathComponent(name), options: .atomic)
-                        names.append(name)
+                        let ext: String
+                        if let mime = http.mimeType?.lowercased(), mime.contains("png") { ext = "png" }
+                        else if let mime = http.mimeType?.lowercased(), mime.contains("webp") { ext = "webp" }
+                        else if let mime = http.mimeType?.lowercased(), mime.contains("gif") { ext = "gif" }
+                        else { ext = "jpg" }
+                        let name = String(format: "%04d.%@", index + 1, ext)
+                        try data.write(to: temporaryFolder.appendingPathComponent(name), options: .atomic)
+                        savedNames.append(name)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        self.downloadFailures += 1
                     }
 
-                    self.chapters.insert(
-                        SavedChapter(title: safeTitle, folder: folder.lastPathComponent, files: names),
-                        at: 0
-                    )
-                    self.status = "Saved \(names.count) images; \(failures) failed. Open Offline Library to read."
-                } catch {
-                    self.status = "Could not save chapter: \(error.localizedDescription)"
+                    self.downloadCompleted = index + 1
+                    self.status = "Saving images: \(self.downloadCompleted) of \(self.downloadTotal)"
                 }
+
+                try Task.checkCancellation()
+                guard !savedNames.isEmpty else {
+                    try? fileManager.removeItem(at: temporaryFolder)
+                    self.status = "No images could be downloaded. Check the chapter and try again."
+                    self.isDownloading = false
+                    self.downloadTask = nil
+                    return
+                }
+
+                let destination = library.appendingPathComponent(folderName, isDirectory: true)
+                try fileManager.moveItem(at: temporaryFolder, to: destination)
+                self.chapters.insert(
+                    SavedChapter(title: chapterTitle, folder: folderName, files: savedNames),
+                    at: 0
+                )
+                self.status = "Saved \(savedNames.count) images; \(self.downloadFailures) failed."
+                self.isDownloading = false
+                self.downloadTask = nil
+            } catch is CancellationError {
+                if let temporaryFolder { try? fileManager.removeItem(at: temporaryFolder) }
+                self.status = "Download cancelled. No incomplete chapter was added."
+                self.isDownloading = false
+                self.downloadTask = nil
+            } catch {
+                if let temporaryFolder { try? fileManager.removeItem(at: temporaryFolder) }
+                self.status = "Could not save chapter: \(error.localizedDescription)"
+                self.isDownloading = false
+                self.downloadTask = nil
             }
         }
-    }
-
-    private func jsonArray(_ values: [String]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: values),
-              let string = String(data: data, encoding: .utf8) else { return "[]" }
-        return string
     }
 }
 
@@ -412,6 +480,16 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .lineLimit(2)
+                    if model.isDownloading {
+                        HStack(spacing: 10) {
+                            ProgressView(value: Double(model.downloadCompleted), total: Double(max(model.downloadTotal, 1)))
+                            Text("\(model.downloadCompleted)/\(model.downloadTotal)")
+                                .font(.caption2.monospacedDigit())
+                            Button("Cancel") { model.cancelDownload() }
+                                .font(.caption)
+                                .buttonStyle(.bordered)
+                        }
+                    }
 
                     // Reading List = online bookmarks. Offline Library = downloaded files.
                     HStack(spacing: 6) {
@@ -846,8 +924,8 @@ VStack(spacing: 12) {
                                     .lineLimit(1)
                                 let progress = bookmark.progress ?? 0
                                 Text(progress > 0.01
-                                     ? "\(Int(progress * 100))% read â€¢ Last read \((bookmark.lastReadAt ?? bookmark.savedAt).formatted(date: .abbreviated, time: .shortened))"
-                                     : "Not started â€¢ Saved \(bookmark.savedAt.formatted(date: .abbreviated, time: .shortened))")
+                                     ? "\(Int(progress * 100))% read Ã¢â‚¬Â¢ Last read \((bookmark.lastReadAt ?? bookmark.savedAt).formatted(date: .abbreviated, time: .shortened))"
+                                     : "Not started Ã¢â‚¬Â¢ Saved \(bookmark.savedAt.formatted(date: .abbreviated, time: .shortened))")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                             }

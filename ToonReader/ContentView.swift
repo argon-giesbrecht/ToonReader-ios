@@ -334,7 +334,8 @@ final class ReaderModel: ObservableObject {
         guard let webView, let pageURL = webView.url else {
             status = "Open a chapter before saving it."
             return
-        }let urls = imageURLs.compactMap(URL.init(string:))
+        }
+        let urls = imageURLs.compactMap(URL.init(string:))
         guard !urls.isEmpty else {
             status = "No valid image URLs were collected."
             return
@@ -1020,5 +1021,6 @@ struct OfflineChapterView: View {
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
+
 
 
